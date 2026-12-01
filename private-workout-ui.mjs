@@ -1,4 +1,4 @@
-import { createPrivateWorkout, historyIndex, openPrivateWorkout } from "./private-workout.mjs";
+import { createPrivateWorkout, historyIndex, openPrivateWorkout, VerificationUnavailable } from "./private-workout.mjs";
 import { privateWorkoutStorage } from "./encrypted-editor-storage.mjs";
 
 const byId = id => document.getElementById(id);
@@ -9,7 +9,9 @@ const filter = byId("filter"), phrase = byId("phrase"), backupPhrase = byId("bac
 const status = byId("status");
 const pageSize = 25;
 let session, pending, reverify, timer, selected, index = [], page = 0;
-let reconnectRequired = false, dirty = false;
+let reconnectRequired = false, retryAfterPending = false, dirty = false;
+let editVersion = 0, queued, inFlightVersion, checkpointing = false, pausing = false;
+const retryVerification = byId("retry-verification");
 const initialActions = access.querySelectorAll("button:not([value=resume])");
 const resume = access.querySelector("[value=resume]");
 
@@ -30,22 +32,28 @@ function setStatus(text) {
 }
 function updateControls() {
   const paused = !!session?.paused;
-  byId("access").hidden = !!session && !paused;
+  byId("access").hidden = pausing || (!!session && !paused);
   byId("access-controls").disabled = !reverify || !!pending ||
     (paused ? reconnectRequired : !navigator.onLine || !!session);
   for (const button of initialActions) button.hidden = paused;
   resume.hidden = byId("end-paused").hidden = !paused;
-  const blocked = !!pending || !session || paused || reconnectRequired;
-  byId("save").disabled = blocked || session.readOnly;
-  byId("export").disabled = blocked || !navigator.onLine;
-  for (const field of exerciseList.querySelectorAll("fieldset")) field.disabled = blocked || session.readOnly;
+  retryVerification.hidden = !session || !reconnectRequired || pausing;
+  retryVerification.disabled = !!pending || !navigator.onLine;
+  const blocked = !session || paused || pausing || reconnectRequired;
+  byId("save").disabled = blocked || (!!pending && !checkpointing) || session.readOnly;
+  byId("export").disabled = blocked || !!pending || !navigator.onLine;
+  for (const field of exerciseList.querySelectorAll("fieldset"))
+    field.disabled = blocked || (!!pending && !checkpointing) || session.readOnly;
 }
 function lock(message) {
   pending?.abort();
+  queued = undefined;
+  pausing = retryAfterPending = false;
   const closing = session;
   session = undefined;
   closing?.lock(message);
-  clearTimeout(timer);
+  clearInterval(timer);
+  byId("session-time").hidden = true;
   selected = undefined;
   clearWorkspace();
   setStatus(message);
@@ -62,25 +70,54 @@ function clearWorkspace() {
   byId("workout-name").textContent = byId("history-count").textContent = "";
   byId("workspace").hidden = workout.hidden = true;
 }
+function finishPause(message) {
+  session.pause();
+  pausing = false;
+  setStatus(message);
+  updateControls();
+}
+
 function pause() {
+  if (pausing) return;
   if (!session || session.paused) {
     pending?.abort();
     phrase.value = "";
     return;
   }
   const hadDraft = dirty;
-  pending?.abort();
-  session.pause();
   clearWorkspace();
-  setStatus(hadDraft ? "Paused. Unconfirmed edits may be missing. Resume from the last committed save." :
+  if (checkpointing) {
+    // Hide immediately, but let already submitted checkpoints finish while
+    // this session is still authorized. A frozen process may never finish them.
+    pausing = true;
+    setStatus("Paused. Checking the submitted encrypted save.");
+    updateControls();
+    return;
+  }
+  pending?.abort();
+  finishPause(hadDraft ? "Paused. Unconfirmed edits may be missing. Resume from the last committed save." :
     "Paused. Enter the workspace passphrase to resume.");
-  updateControls();
 }
+
 function watchExpiry() {
-  clearTimeout(timer);
-  timer = setTimeout(() => lock("Private session expired. Reconnect and unlock."),
-    session.remainingMs);
+  clearInterval(timer);
+  const display = byId("session-time");
+  display.hidden = false;
+  function tick() {
+    if (!session) return;
+    const remaining = session.remainingMs;
+    if (remaining <= 0) {
+      lock("Private session expired. Reconnect and unlock. Check the last committed revision.");
+      return;
+    }
+    const seconds = Math.ceil(remaining / 1000);
+    display.textContent = "Session time remaining " + Math.floor(seconds / 60) + ":" +
+      String(seconds % 60).padStart(2, "0");
+  }
+  tick();
+  if (session) timer = setInterval(tick, 1000);
 }
+
 async function run(message, action) {
   if (pending) return;
   const operation = new AbortController();
@@ -89,11 +126,15 @@ async function run(message, action) {
   updateControls();
   try { await action(operation.signal); }
   catch (error) {
-    if (!operation.signal.aborted) setStatus("Stopped: " + error.message);
+    if (!operation.signal.aborted) {
+      if (error instanceof VerificationUnavailable) reconnectRequired = !!session;
+      setStatus("Stopped: " + error.message);
+    }
   } finally {
     pending = undefined;
     updateControls();
-    if (reconnectRequired && session && navigator.onLine) {
+    if (retryAfterPending) {
+      retryAfterPending = false;
       void reconnect();
     }
   }
@@ -212,22 +253,60 @@ access.addEventListener("submit", event => {
     setStatus("Unlocked revision " + opened.revision + (opened.readOnly ? " (read-only)." : "."));
   });
 });
-workout.addEventListener("submit", event => {
-  event.preventDefault();
-  if (!session || pending || reconnectRequired || session.readOnly || !selected) return;
-  const exercises = Array.from(exerciseList.children, group => Array.from(group.querySelectorAll("div"), row => ({
-    weight: row.querySelector("[name=weight]").value,
-    reps: row.querySelector("[name=reps]").value,
-    done: row.querySelector("[name=done]").checked
-  })));
-  const offline = !navigator.onLine;
+function requestCheckpoint() {
+  if (!session || !dirty || reconnectRequired || pausing || session.readOnly || !selected ||
+      (pending && !checkpointing) || inFlightVersion === editVersion) return;
+  queued = {
+    id: selected, version: editVersion,
+    exercises: Array.from(exerciseList.children, group => Array.from(group.querySelectorAll(".set-row"), row => ({
+      weight: row.querySelector("[name=weight]").value,
+      reps: row.querySelector("[name=reps]").value,
+      done: row.querySelector("[name=done]").checked
+    })))
+  };
+  if (checkpointing) return;
+  checkpointing = true;
+  const active = session;
   void run("Saving encrypted revision…", async signal => {
-    const revision = await session.save({ id: selected, exercises, offline, signal });
-    if (!signal.aborted) {
-      markDirty(false);
-      setStatus("Saved encrypted revision " + revision + (offline ? " offline on this device." : "."));
+    let saved, savedVersion, failed;
+    try {
+      while (queued && !signal.aborted) {
+        const checkpoint = queued;
+        queued = undefined;
+        inFlightVersion = checkpoint.version;
+        const offline = !navigator.onLine;
+        saved = await active.save({ ...checkpoint, offline, signal });
+        savedVersion = checkpoint.version;
+        if (signal.aborted) break;
+        if (!queued && checkpoint.version === editVersion) {
+          markDirty(false);
+          setStatus("Saved encrypted revision " + saved + (offline ? " offline on this device." : "."));
+        } else if (!queued && !pausing) {
+          setStatus("Saved revision " + saved + ". Newer edits are unsaved.");
+        }
+      }
+    } catch (error) {
+      failed = error;
+      if (error instanceof VerificationUnavailable) reconnectRequired = session === active;
+      if (!signal.aborted) setStatus("Save failed: " + error.message +
+        (reconnectRequired ? " Retry verification, then save again." : ""));
+    } finally {
+      queued = undefined;
+      inFlightVersion = undefined;
+      checkpointing = false;
+      if (session === active && pausing) {
+        finishPause(failed || signal.aborted || !saved || savedVersion !== editVersion ?
+          "Paused. Save was not confirmed. Resume to check the last committed revision." :
+          "Paused. Saved encrypted revision " + saved + ". Enter the passphrase to resume.");
+      } else if (session === active && signal.aborted) {
+        setStatus("Save interrupted. Pause and resume to check the committed revision, or retry verification.");
+      }
     }
   });
+}
+workout.addEventListener("submit", event => {
+  event.preventDefault();
+  requestCheckpoint();
 });
 byId("backup").addEventListener("submit", event => {
   event.preventDefault();
@@ -258,7 +337,14 @@ function navigate(show) {
 }
 byId("show-history").onclick = byId("back-to-history").onclick = () => navigate("history");
 byId("show-favorites").onclick = () => navigate("favorites");
-workout.addEventListener("input", () => markDirty(true));
+workout.addEventListener("input", () => {
+  editVersion++;
+  markDirty(true);
+  if (checkpointing) byId("edit-status").textContent = "Saving · newer edits pending";
+});
+workout.addEventListener("change", event => {
+  if (event.target.name === "done") requestCheckpoint();
+});
 byId("earlier").onclick = () => { page--; showHistory(); };
 byId("later").onclick = () => { page++; showHistory(); };
 filter.oninput = () => { page = 0; showHistory(); };
@@ -276,6 +362,7 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("storage", event => {
   if (event.key === null || event.key === "lift-journal-auth-test-v1") lock("Account session changed. Unlock again.");
 });
+retryVerification.onclick = () => void reconnect();
 function reconnect() {
   if (!session || pending || !navigator.onLine || !reconnectRequired) return;
   return run("Rechecking account after reconnect…", async signal => {
@@ -299,7 +386,10 @@ window.addEventListener("online", () => {
   settling?.abort();
   updateControls();
   if (!settling) void reconnect();
-  else setStatus("Waiting to reverify the account after reconnect…");
+  else {
+    retryAfterPending = true;
+    setStatus("Waiting to reverify the account after reconnect…");
+  }
 });
 
 async function init() {
@@ -323,9 +413,19 @@ async function init() {
       account = next;
     });
     reverify = async signal => {
-      if (!navigator.onLine) throw Error("Reconnect to verify the account.");
-      const { data, error } = await client.auth.getUser();
+      if (!navigator.onLine) throw new VerificationUnavailable("Reconnect to verify the account.");
+      let response;
+      try { response = await client.auth.getUser(); }
+      catch (error) {
+        signal?.throwIfAborted();
+        if (error instanceof TypeError) throw new VerificationUnavailable("Network verification unavailable.");
+        throw error;
+      }
       signal?.throwIfAborted();
+      const { data, error } = response;
+      if (error instanceof TypeError || error?.name === "AuthRetryableFetchError" || error?.status === 0 ||
+          error?.status === 408 || error?.status === 429 || error?.status >= 500)
+        throw new VerificationUnavailable("Network verification unavailable.");
       if (error || !data?.user?.id) throw Error("Sign in as the workspace owner.");
       if (account && data.user.id !== account) {
         lock("Account changed. Unlock again.");

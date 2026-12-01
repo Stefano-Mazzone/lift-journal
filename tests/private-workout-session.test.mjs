@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPrivateWorkout, openPrivateWorkout } from "../private-workout.mjs";
+import { createPrivateWorkout, openPrivateWorkout, VerificationUnavailable } from "../private-workout.mjs";
 
 const minute = 60_000;
 const owner = "fictional-owner";
@@ -21,7 +21,11 @@ async function setup() {
   };
   const signal = new AbortController().signal;
   const args = { store, signal, passphrase, count: 3,
-    reverify: async () => { state.authCalls++; return state.owner; },
+    reverify: async () => {
+      state.authCalls++;
+      if (state.weak) throw new VerificationUnavailable("Temporary network failure.");
+      return state.owner;
+    },
     now: () => state.wall, monotonic: () => state.monotonic };
   await createPrivateWorkout(args);
   const session = await openPrivateWorkout(args);
@@ -86,4 +90,38 @@ test("pausing a pending offline save leaves the committed revision available for
   await session.resume({ passphrase, offline: true, signal });
   assert.equal(session.revision, 1);
   assert.equal(session.data.sessions["workout-0"].exercises[0].sets[0].weight, "20");
+});
+
+test("a transient reconnect failure holds writes until verified retry without extending the grant", async () => {
+  const { session, store, state, signal } = await setup();
+  state.wall = state.monotonic = 119 * minute;
+  state.weak = true;
+  await assert.rejects(session.reconnect(signal), /Temporary network failure/);
+  const exercises = session.data.sessions["workout-0"].exercises.map(exercise => structuredClone(exercise.sets));
+  exercises[0][0].done = false;
+  const args = { id: "workout-0", exercises, offline: true, signal };
+  await assert.rejects(session.save(args), /verify the account first/);
+  assert.equal((await store.read()).current.revision, 1);
+  state.weak = false;
+  await session.reconnect(signal);
+  assert.equal(await session.save(args), 2);
+  state.wall = state.monotonic = 120 * minute;
+  await assert.rejects(session.save(args), /expired/);
+});
+
+test("an interruption after commit reconciles the revision and retrying identical edits is idempotent", async () => {
+  const { session, store, signal } = await setup();
+  const save = store.save;
+  const operation = new AbortController();
+  store.save = async (...args) => {
+    await save(...args);
+    operation.abort();
+  };
+  const exercises = session.data.sessions["workout-0"].exercises.map(exercise => structuredClone(exercise.sets));
+  exercises[0][0].done = false;
+  const args = { id: "workout-0", exercises, offline: true };
+  await session.save({ ...args, signal: operation.signal });
+  assert.equal(session.revision, 2);
+  assert.equal(await session.save({ ...args, signal }), 2);
+  assert.equal((await store.read()).previous.revision, 1);
 });

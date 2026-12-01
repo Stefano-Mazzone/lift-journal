@@ -2,6 +2,7 @@ import { fictionalWorkoutData } from "./encrypted-editor.mjs";
 import { sealVault, vaultStorageKey } from "./stage6b-vault-core.mjs";
 
 export const OFFLINE_WINDOW_MS = 120 * 60 * 1000;
+export class VerificationUnavailable extends Error {}
 const MAX_SNAPSHOT_BYTES = 20 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -86,6 +87,10 @@ async function verified(reverify, signal, expected) {
       reverify(request)
     ]);
     request.throwIfAborted();
+  } catch (error) {
+    if (timeout.aborted && !signal?.aborted)
+      throw new VerificationUnavailable("Account verification timed out.");
+    throw error;
   } finally {
     request.removeEventListener("abort", abort);
   }
@@ -124,6 +129,7 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
   const monotonicDeadline = monotonic() + windowMs;
   let visibility = new AbortController();
   let writing = false;
+  let verificationPending = false;
   function lock(reason = "Private workspace locked.") {
     key = data = current = null;
     lifetime.abort(Error(reason));
@@ -141,10 +147,12 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
     requireActive();
     try { await verified(reverify, signal, owner); }
     catch (error) {
-      if (!signal.aborted) lock("Account verification failed. Unlock again online.");
+      if (error instanceof VerificationUnavailable) verificationPending = true;
+      else if (!signal.aborted) lock("Account verification failed. Unlock again online.");
       throw error;
     }
     requireActive();
+    verificationPending = false;
   }
   return {
     get data() { requireUnlocked(); return data; },
@@ -163,6 +171,7 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
     async resume({ passphrase, offline, signal }) {
       requireActive();
       if (key || writing) throw Error("Wait for the previous operation to settle.");
+      if (offline && verificationPending) throw new VerificationUnavailable("Reconnect and verify the account first.");
       const operation = AbortSignal.any([lifetime.signal, visibility.signal, signal]);
       if (!offline) await confirmOnline(operation);
       const opened = await read(passphrase, operation);
@@ -177,7 +186,9 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
     async save({ id, exercises, offline, signal }) {
       requireUnlocked();
       if (previous || writing) throw Error("This workspace cannot accept another save.");
-      const operation = AbortSignal.any([lifetime.signal, visibility.signal, signal]);
+      if (offline && verificationPending) throw new VerificationUnavailable("Reconnect and verify the account first.");
+      const visibleSession = visibility.signal;
+      const operation = AbortSignal.any([lifetime.signal, visibleSession, signal]);
       writing = true;
       try {
         if (!offline) await confirmOnline(operation);
@@ -194,6 +205,14 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
             return { ...set, weight, reps, done };
           }) };
         });
+        if (JSON.stringify(updated) === JSON.stringify(workout.exercises)) {
+          const latest = await store.read(owner, operation);
+          requireUnlocked();
+          operation.throwIfAborted();
+          if (latest?.current?.sealed !== current.sealed || latest.current.revision !== current.revision)
+            throw Error("Another tab saved a newer revision. Lock and reopen to review it.");
+          return current.revision;
+        }
         const nextData = { ...data, sessions: { ...data.sessions, [id]: { ...workout, exercises: updated } } };
         const revision = current.revision + 1;
         if (!Number.isSafeInteger(revision)) throw Error("Revision limit reached.");
@@ -201,9 +220,12 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
         requireActive();
         operation.throwIfAborted();
         await store.save({ owner, current }, next, operation, requireUnlocked);
-        operation.throwIfAborted();
-        data = nextData;
-        current = next;
+        // If the caller was interrupted after transaction completion, reconcile
+        // this still-unlocked session with the committed head before another edit.
+        if (!lifetime.signal.aborted && !visibleSession.aborted) {
+          data = nextData;
+          current = next;
+        }
         return revision;
       } finally {
         writing = false;

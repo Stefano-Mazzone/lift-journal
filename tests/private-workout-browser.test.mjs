@@ -17,13 +17,14 @@ const mock = `
 export function createClient() {
   let id = "fictional-owner", callback;
   window.testAuth = {
-    calls: 0, reject: false, hang: false,
+    calls: 0, reject: false, hang: false, weak: false,
     change(next) { id = next; callback(next ? "SIGNED_IN" : "SIGNED_OUT", next ? { user: { id } } : null); }
   };
   return { auth: {
     async getUser() {
       window.testAuth.calls++;
       if (window.testAuth.hang) await new Promise(() => {});
+      if (window.testAuth.weak) return { error: { name: "AuthRetryableFetchError", status: 503 } };
       return window.testAuth.reject ? { error: new Error("Session revoked") } :
         { data: { user: id ? { id } : null } };
     },
@@ -92,12 +93,12 @@ test("private browser preview integrates History, favorites, offline saves, lock
   await a.click("#show-history");
   await Promise.all([openWorkout(a), openWorkout(b)]);
   const calls = await a.evaluate(() => window.testAuth.calls);
+  assert.match(await a.textContent("#session-time"), /Session time remaining (120|119):/);
   await context.setOffline(true);
   await status(a, "Offline. This unlocked workspace");
   await weight(a).fill("25");
   await a.locator("[name=reps]").first().fill("10");
   await a.locator("[name=done]").first().uncheck();
-  await a.click("#save");
   await status(a, "Saved encrypted revision 2 offline");
   assert.equal(await a.evaluate(() => window.testAuth.calls), calls);
   await weight(a).fill("99");
@@ -166,18 +167,31 @@ test("private browser preview integrates History, favorites, offline saves, lock
   assert.equal(await a.locator("#workspace").isHidden(), true);
   await a.evaluate(() => { window.testAuth.reject = false; });
   await access(a, "open", "Unlocked revision 2");
+  await openWorkout(a);
+  await weight(a).fill("26");
+  await a.evaluate(() => { window.testAuth.weak = true; });
+  await a.locator("[name=done]").first().check();
+  await status(a, "Save failed: Network verification unavailable");
+  assert.equal(await weight(a).inputValue(), "26");
+  assert.equal(await a.locator("#save").isDisabled(), true);
   await context.setOffline(true);
+  assert.equal(await a.locator("#save").isDisabled(), true);
   await a.evaluate(() => { window.testAuth.hang = true; });
   await context.setOffline(false);
-  await a.getByRole("status").filter({ hasText: "Account verification failed" }).waitFor({ timeout: 15_000 });
-  assert.equal(await a.locator("#workspace").isHidden(), true);
+  await a.getByRole("status").filter({ hasText: "Account verification timed out" }).waitFor({ timeout: 15_000 });
+  assert.equal(await a.locator("#save").isDisabled(), true);
+  await a.evaluate(() => { window.testAuth.hang = window.testAuth.weak = false; });
+  await a.click("#retry-verification");
+  await status(a, "Account reverified");
+  await a.click("#save");
+  await status(a, "Saved encrypted revision 3");
   await b.evaluate(() => window.testAuth.change("fictional-admin"));
   await status(b, "Account changed");
   await access(b, "open", "Create a fictional workspace for this account first");
   await b.evaluate(() => window.testAuth.change("fictional-owner"));
-  await access(b, "previous", "Unlocked revision 1 (read-only)");
+  await access(b, "previous", "Unlocked revision 2 (read-only)");
   await openWorkout(b);
-  assert.equal(await weight(b).inputValue(), "20");
+  assert.equal(await weight(b).inputValue(), "25");
   assert.equal(await b.locator("#save").isDisabled(), true);
   assert.deepEqual(await b.evaluate(() => Object.fromEntries(Object.entries(localStorage))), original);
   assert.deepEqual(unexpected, []);
@@ -225,14 +239,17 @@ test("Chromium benchmarks fictional histories and checks expiry without persisti
       if (history.length !== count) throw Error("History length mismatch.");
       const competing = await openPrivateWorkout(args);
       const saveArgs = { id: "workout-0", offline: true, signal,
-        exercises: data.sessions["workout-0"].exercises.map(exercise => exercise.sets) };
+        exercises: data.sessions["workout-0"].exercises.map(exercise => structuredClone(exercise.sets)) };
+      saveArgs.exercises[0][0].done = false;
       const saves = await measure("concurrentSavesMs", () =>
         Promise.allSettled([opened.save(saveArgs), competing.save(saveArgs)]));
       if (saves.filter(save => save.status === "fulfilled").length !== 1) throw Error("CAS did not isolate saves.");
       const fresh = await openPrivateWorkout(args);
+      saveArgs.exercises[0][0].done = true;
       await measure("singleSaveMs", () => fresh.save(saveArgs));
       const repeated = [];
       for (let set = 0; set < 5; set++) {
+        saveArgs.exercises[0][0].done = !saveArgs.exercises[0][0].done;
         const start = performance.now();
         await fresh.save(saveArgs);
         repeated.push(performance.now() - start);
@@ -250,4 +267,80 @@ test("Chromium benchmarks fictional histories and checks expiry without persisti
     }, { count, throttle, phrase });
     t.diagnostic(JSON.stringify(metrics));
   }
+});
+
+test("completion checkpoints drain on freeze and reconcile an unacknowledged commit", onlyBrowser, async t => {
+  const { context, page, errors } = await browserContext(t);
+  const tab = await page();
+  const status = text => tab.getByRole("status").filter({ hasText: text }).waitFor();
+  const access = async (action, expected) => {
+    await tab.fill("#phrase", phrase);
+    await tab.click(`#access button[value="${action}"]`);
+    await status(expected);
+  };
+  const openWorkout = () => tab.getByRole("button", { name: "Fictional workout 300", exact: true }).click();
+  const done = tab.locator("[name=done]");
+  await access("create", "Fictional history created");
+  await access("open", "Unlocked revision 1");
+  await openWorkout();
+  await context.setOffline(true);
+  await status("Offline. This unlocked workspace");
+  await tab.locator("[name=weight]").first().fill("42.5");
+  await tab.locator("[name=reps]").first().fill("7");
+  await tab.evaluate(() => {
+    window.putStatus = [];
+    const put = IDBObjectStore.prototype.put;
+    window.originalCheckpointPut = put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args);
+      request.addEventListener("success", () => {
+        window.putStatus.push(document.getElementById("status").textContent);
+      });
+      return request;
+    };
+    for (const box of [...document.querySelectorAll("[name=done]")].slice(0, 3)) box.click();
+    document.dispatchEvent(new Event("freeze"));
+  });
+  const lifecycle = await context.newCDPSession(tab);
+  await lifecycle.send("Page.setWebLifecycleState", { state: "frozen" });
+  await lifecycle.send("Page.setWebLifecycleState", { state: "active" });
+  await status("Paused. Saved encrypted revision 3");
+  assert.deepEqual(await tab.evaluate(() => window.putStatus), [
+    "Paused. Checking the submitted encrypted save.", "Paused. Checking the submitted encrypted save."
+  ]);
+  assert.equal(await tab.locator("#exercises input").count(), 0);
+  await access("resume", "Resumed revision 3");
+  for (let i = 0; i < 3; i++) assert.equal(await done.nth(i).isChecked(), false);
+  assert.equal(await tab.locator("[name=weight]").first().inputValue(), "42.5");
+  assert.equal(await tab.locator("[name=reps]").first().inputValue(), "7");
+
+  await tab.evaluate(() => {
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = window.originalCheckpointPut.apply(this, args);
+      request.addEventListener("success", () => this.transaction.abort());
+      return request;
+    };
+  });
+  await done.nth(0).check();
+  await status("Save failed");
+  assert.equal(await done.nth(0).isChecked(), true);
+  await tab.evaluate(() => {
+    IDBObjectStore.prototype.put = function (...args) {
+      // Deliver teardown before the app's completion callback can acknowledge
+      // the already committed transaction.
+      this.transaction.addEventListener("complete", () => window.dispatchEvent(new Event("pagehide")), { capture: true });
+      return window.originalCheckpointPut.apply(this, args);
+    };
+  });
+  await tab.click("#save");
+  await status("Private workspace locked on navigation");
+  await tab.evaluate(() => { IDBObjectStore.prototype.put = window.originalCheckpointPut; });
+  await context.setOffline(false);
+  await access("open", "Unlocked revision 4");
+  await openWorkout();
+  assert.equal(await done.nth(0).isChecked(), true);
+  assert.equal(await done.nth(1).isChecked(), false);
+  await done.nth(1).check();
+  await status("Saved encrypted revision 5");
+  assert.deepEqual(errors, []);
 });
