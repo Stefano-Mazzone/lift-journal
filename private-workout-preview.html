@@ -14,6 +14,22 @@ button, input { font: inherit; padding: .4rem; max-width: 100%; }
 button { margin: .2rem; }
 label { display: inline-flex; align-items: center; gap: .4rem; margin: .3rem; }
 input[inputmode] { width: 5rem; }
+button, input:not([type=checkbox]) { min-height: 44px; }
+input[type=checkbox] { width: 1.3rem; height: 1.3rem; }
+nav, .workout-actions { display: flex; flex-wrap: wrap; gap: .25rem; align-items: center; }
+.workout-actions { position: sticky; top: 0; z-index: 1; background: #0c151c; padding: .4rem 0; }
+#history-list { padding-inline-start: 0; list-style: none; }
+#history-list li { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+#history-list li button { flex: 1; text-align: start; }
+.set-row { display: grid; grid-template-columns: auto repeat(3, minmax(0, 1fr)); align-items: center; }
+@media (max-width: 540px) {
+  body { padding: .5rem; }
+  section, fieldset { padding: .5rem; }
+  .set-row { grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid #3d5667; }
+  .set-row > span { grid-column: 1 / -1; }
+  .set-row label { min-width: 0; display: grid; justify-items: start; }
+  input[inputmode] { box-sizing: border-box; width: 100%; }
+}
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -27,16 +43,19 @@ input[inputmode] { width: 5rem; }
 <label for="phrase">Workspace passphrase</label>
 <input id="phrase" type="password" autocomplete="off" maxlength="1024" required>
 <button value="open">Unlock</button>
+<button value="resume" hidden>Resume workout</button>
 <button value="create">Create fictional history</button>
 <button value="previous">Open previous revision</button>
 </fieldset>
 </form>
 <p id="status" role="status"></p>
+<button id="end-paused" type="button" hidden>End private session</button>
 <section id="workspace" hidden>
 <nav aria-label="Private workouts">
 <button id="show-history" type="button">History</button>
 <button id="show-favorites" type="button">Favorites</button>
-<button id="lock" type="button">Lock</button>
+<button id="pause" type="button">Pause</button>
+<button id="lock" type="button">End session</button>
 </nav>
 <section id="history">
 <h2>History</h2>
@@ -47,8 +66,12 @@ input[inputmode] { width: 5rem; }
 <section id="favorites" hidden><h2>Favorite movements</h2><ul id="favorite-list"></ul></section>
 <form id="workout" hidden>
 <h2 id="workout-name"></h2>
-<div id="exercises"></div>
+<div class="workout-actions">
+<button id="back-to-history" type="button">Back to History</button>
 <button id="save">Save encrypted sets</button>
+<span id="edit-status"></span>
+</div>
+<div id="exercises"></div>
 </form>
 <form id="backup">
 <label for="backup-phrase">Passphrase for encrypted backup</label>

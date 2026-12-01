@@ -54,7 +54,7 @@ function workspaceStorage(databaseName, factory) {
       request.onsuccess = () => handle(() => result(request.result));
     }),
     create: (entry, signal) => transact("readwrite", signal, store => store.add(entry)),
-    save: (expected, current, signal) => transact("readwrite", signal, (store, handle) => {
+    save: (expected, current, signal, beforeWrite) => transact("readwrite", signal, (store, handle) => {
       const request = store.get(expected.owner);
       request.onsuccess = () => handle(() => {
         const found = request.result;
@@ -62,6 +62,7 @@ function workspaceStorage(databaseName, factory) {
             found.current.revision !== expected.current.revision) {
           throw Error("Another tab saved a newer revision. Lock and reopen to review it.");
         }
+        beforeWrite?.();
         store.put({ owner: found.owner, current, previous: found.current });
       });
     })

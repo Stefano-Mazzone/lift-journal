@@ -9,12 +9,33 @@ const filter = byId("filter"), phrase = byId("phrase"), backupPhrase = byId("bac
 const status = byId("status");
 const pageSize = 25;
 let session, pending, reverify, timer, selected, index = [], page = 0;
-let reconnectRequired = false;
+let reconnectRequired = false, dirty = false;
+const initialActions = access.querySelectorAll("button:not([value=resume])");
+const resume = access.querySelector("[value=resume]");
 
-function setStatus(text) { status.textContent = text; }
+function warnBeforeLeaving(event) {
+  event.preventDefault();
+  event.returnValue = "";
+}
+function markDirty(value) {
+  dirty = value;
+  byId("edit-status").textContent = value ? "Unsaved changes" : "";
+  if (value) window.addEventListener("beforeunload", warnBeforeLeaving);
+  else window.removeEventListener("beforeunload", warnBeforeLeaving);
+}
+
+function setStatus(text) {
+  status.textContent = text;
+  if (!workout.hidden) byId("edit-status").textContent = text;
+}
 function updateControls() {
-  byId("access-controls").disabled = !reverify || !!pending || !navigator.onLine || !!session;
-  const blocked = !!pending || !session || reconnectRequired;
+  const paused = !!session?.paused;
+  byId("access").hidden = !!session && !paused;
+  byId("access-controls").disabled = !reverify || !!pending ||
+    (paused ? reconnectRequired : !navigator.onLine || !!session);
+  for (const button of initialActions) button.hidden = paused;
+  resume.hidden = byId("end-paused").hidden = !paused;
+  const blocked = !!pending || !session || paused || reconnectRequired;
   byId("save").disabled = blocked || session.readOnly;
   byId("export").disabled = blocked || !navigator.onLine;
   for (const field of exerciseList.querySelectorAll("fieldset")) field.disabled = blocked || session.readOnly;
@@ -26,6 +47,12 @@ function lock(message) {
   closing?.lock(message);
   clearTimeout(timer);
   selected = undefined;
+  clearWorkspace();
+  setStatus(message);
+  updateControls();
+}
+function clearWorkspace() {
+  markDirty(false);
   index = [];
   page = 0;
   phrase.value = backupPhrase.value = filter.value = "";
@@ -34,13 +61,25 @@ function lock(message) {
   exerciseList.replaceChildren();
   byId("workout-name").textContent = byId("history-count").textContent = "";
   byId("workspace").hidden = workout.hidden = true;
-  setStatus(message);
+}
+function pause() {
+  if (!session || session.paused) {
+    pending?.abort();
+    phrase.value = "";
+    return;
+  }
+  const hadDraft = dirty;
+  pending?.abort();
+  session.pause();
+  clearWorkspace();
+  setStatus(hadDraft ? "Paused. Unconfirmed edits may be missing. Resume from the last committed save." :
+    "Paused. Enter the workspace passphrase to resume.");
   updateControls();
 }
 function watchExpiry() {
   clearTimeout(timer);
   timer = setTimeout(() => lock("Private session expired. Reconnect and unlock."),
-    Math.max(0, session.expiresAt - Date.now()));
+    session.remainingMs);
 }
 async function run(message, action) {
   if (pending) return;
@@ -84,6 +123,8 @@ function showWorkout(id) {
   try { record = session.data.sessions[id]; }
   catch { return; }
   selected = id;
+  markDirty(false);
+  byId("history").hidden = byId("favorites").hidden = true;
   byId("workout-name").textContent = record.name;
   exerciseList.replaceChildren(...record.exercises.map(exercise => {
     const group = document.createElement("fieldset");
@@ -92,7 +133,10 @@ function showWorkout(id) {
     group.append(legend);
     exercise.sets.forEach((set, i) => {
       const row = document.createElement("div");
-      row.append("Set " + (i + 1));
+      row.className = "set-row";
+      const number = document.createElement("span");
+      number.textContent = "Set " + (i + 1);
+      row.append(number);
       for (const [name, title] of [["weight", "Weight (" + session.data.unit + ")"], ["reps", "Reps"], ["done", "Completed"]]) {
         const label = document.createElement("label");
         const input = document.createElement("input");
@@ -113,6 +157,8 @@ function showWorkout(id) {
     return group;
   }));
   workout.hidden = false;
+  byId("workout-name").tabIndex = -1;
+  byId("workout-name").focus();
   updateControls();
 }
 function activate(opened) {
@@ -121,6 +167,10 @@ function activate(opened) {
   opened.signal.addEventListener("abort", () => {
     if (session === opened) lock(opened.signal.reason.message);
   }, { once: true });
+  renderWorkspace(opened);
+  watchExpiry();
+}
+function renderWorkspace(opened) {
   index = historyIndex(opened.data);
   favoriteList.replaceChildren(...opened.data.favoriteMovements.map(name => {
     const li = document.createElement("li");
@@ -131,14 +181,24 @@ function activate(opened) {
   byId("history").hidden = false;
   byId("favorites").hidden = true;
   showHistory();
-  watchExpiry();
+  if (selected && Object.hasOwn(opened.data.sessions, selected)) showWorkout(selected);
 }
 access.addEventListener("submit", event => {
   event.preventDefault();
-  if (!navigator.onLine || !reverify || session || pending) return;
+  if (!reverify || pending || document.hidden) return;
   const passphrase = phrase.value;
   phrase.value = "";
   const action = event.submitter?.value;
+  if (session?.paused && !reconnectRequired) {
+    void run("Resuming private workout…", async signal => {
+      await session.resume({ passphrase, offline: !navigator.onLine, signal });
+      if (signal.aborted) return;
+      renderWorkspace(session);
+      setStatus("Resumed revision " + session.revision + ".");
+    });
+    return;
+  }
+  if (session || !navigator.onLine) return;
   void run("Verifying account and encrypted workspace…", async signal => {
     const args = { store, reverify, passphrase, signal };
     if (action === "create") {
@@ -163,7 +223,10 @@ workout.addEventListener("submit", event => {
   const offline = !navigator.onLine;
   void run("Saving encrypted revision…", async signal => {
     const revision = await session.save({ id: selected, exercises, offline, signal });
-    if (!signal.aborted) setStatus("Saved encrypted revision " + revision + (offline ? " offline on this device." : "."));
+    if (!signal.aborted) {
+      markDirty(false);
+      setStatus("Saved encrypted revision " + revision + (offline ? " offline on this device." : "."));
+    }
   });
 });
 byId("backup").addEventListener("submit", event => {
@@ -183,16 +246,30 @@ byId("backup").addEventListener("submit", event => {
     setStatus("Encrypted Stage 6B backup downloaded.");
   });
 });
-byId("show-history").onclick = () => { byId("history").hidden = false; byId("favorites").hidden = true; };
-byId("show-favorites").onclick = () => { byId("history").hidden = true; byId("favorites").hidden = false; };
+function navigate(show) {
+  if (pending || (dirty && !window.confirm("Discard unsaved set edits?"))) return;
+  markDirty(false);
+  selected = undefined;
+  exerciseList.replaceChildren();
+  byId("workout-name").textContent = "";
+  workout.hidden = true;
+  byId("history").hidden = show !== "history";
+  byId("favorites").hidden = show !== "favorites";
+}
+byId("show-history").onclick = byId("back-to-history").onclick = () => navigate("history");
+byId("show-favorites").onclick = () => navigate("favorites");
+workout.addEventListener("input", () => markDirty(true));
 byId("earlier").onclick = () => { page--; showHistory(); };
 byId("later").onclick = () => { page++; showHistory(); };
 filter.oninput = () => { page = 0; showHistory(); };
-byId("lock").onclick = () => lock("Private workspace locked.");
+byId("lock").onclick = byId("end-paused").onclick = () => lock("Private workspace locked.");
+byId("pause").onclick = pause;
+document.addEventListener("freeze", pause);
 window.addEventListener("pagehide", () => lock("Private workspace locked on navigation."));
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && session) {
-    try { void session.revision; }
+  if (document.hidden) pause();
+  else if (session) {
+    try { session.checkExpiry(); }
     catch { /* The session clears private content on expiry. */ }
   }
 });
@@ -206,13 +283,14 @@ function reconnect() {
     if (signal.aborted) return;
     reconnectRequired = false;
     watchExpiry();
-    setStatus("Account reverified. Local saves remain on this device.");
+    setStatus(session.paused ? "Account reverified. Enter the passphrase to resume." :
+      "Account reverified. Local saves remain on this device.");
   });
 }
 window.addEventListener("offline", () => {
   pending?.abort();
-  setStatus(session && !reconnectRequired ? "Offline. This unlocked workspace can save locally until it locks." :
-    "Offline. Reconnect to verify the account.");
+  setStatus(session && !reconnectRequired ? (session.paused ? "Offline. Enter the passphrase to resume." :
+    "Offline. This unlocked workspace can save locally until it locks.") : "Offline. Reconnect to verify the account.");
   updateControls();
 });
 window.addEventListener("online", () => {
@@ -244,9 +322,10 @@ async function init() {
         lock("Account changed. Unlock again.");
       account = next;
     });
-    reverify = async () => {
+    reverify = async signal => {
       if (!navigator.onLine) throw Error("Reconnect to verify the account.");
       const { data, error } = await client.auth.getUser();
+      signal?.throwIfAborted();
       if (error || !data?.user?.id) throw Error("Sign in as the workspace owner.");
       if (account && data.user.id !== account) {
         lock("Account changed. Unlock again.");
@@ -256,7 +335,8 @@ async function init() {
       account = data.user.id;
       return account;
     };
-    setStatus("Create or unlock a fictional workspace.");
+    setStatus(navigator.onLine ? "Create or unlock a fictional workspace." :
+      "Create or unlock a fictional workspace after reconnecting to verify the account.");
     updateControls();
   } catch { setStatus("Test account service unavailable. Reconnect and reload."); }
 }

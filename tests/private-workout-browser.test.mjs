@@ -17,12 +17,13 @@ const mock = `
 export function createClient() {
   let id = "fictional-owner", callback;
   window.testAuth = {
-    calls: 0, reject: false,
+    calls: 0, reject: false, hang: false,
     change(next) { id = next; callback(next ? "SIGNED_IN" : "SIGNED_OUT", next ? { user: { id } } : null); }
   };
   return { auth: {
     async getUser() {
       window.testAuth.calls++;
+      if (window.testAuth.hang) await new Promise(() => {});
       return window.testAuth.reject ? { error: new Error("Session revoked") } :
         { data: { user: id ? { id } : null } };
     },
@@ -34,7 +35,8 @@ async function browserContext(t) {
   const { chromium } = require("playwright");
   const browser = await chromium.launch({ executablePath: process.env.LJ_CHROMIUM_BIN });
   t.after(() => browser.close());
-  const context = await browser.newContext({ serviceWorkers: "block" });
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 390, height: 844 },
+    isMobile: true, hasTouch: true });
   const unexpected = [], errors = [];
   await context.route("**/*", async route => {
     const target = new URL(route.request().url());
@@ -98,15 +100,48 @@ test("private browser preview integrates History, favorites, offline saves, lock
   await a.click("#save");
   await status(a, "Saved encrypted revision 2 offline");
   assert.equal(await a.evaluate(() => window.testAuth.calls), calls);
+  await weight(a).fill("99");
+  assert.equal(await a.textContent("#edit-status"), "Unsaved changes");
+  // Headless CDP suspension does not consistently deliver the DOM freeze event.
+  await a.evaluate(() => document.dispatchEvent(new Event("freeze")));
+  await status(a, "Unconfirmed edits may be missing");
+  const lifecycle = await context.newCDPSession(a);
+  await lifecycle.send("Page.setWebLifecycleState", { state: "frozen" });
+  await lifecycle.send("Page.setWebLifecycleState", { state: "active" });
+  assert.equal(await a.locator("#history-list li, #favorite-list li, #exercises input").count(), 0);
+  await access(a, "resume", "Cannot unlock", "wrong fictional passphrase");
+  await access(a, "resume", "Resumed revision 2");
+  assert.equal(await weight(a).inputValue(), "25");
+  assert.equal(await a.evaluate(() => window.testAuth.calls), calls);
+  assert.equal(await a.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await a.evaluate(() => {
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await status(a, "Enter the workspace passphrase to resume");
+  await access(a, "resume", "Resumed revision 2");
   await weight(b).fill("50");
   await b.click("#save");
   await status(b, "Another tab saved a newer revision");
   await a.click("#lock");
   assert.equal(await a.locator("#history-list li").count(), 0);
   assert.equal(await a.locator("#phrase").isDisabled(), true);
+  // Routes supply the page under network emulation, so pin its startup
+  // connectivity flag for the cold-reload check as well.
+  await a.addInitScript(() => {
+    if (location.search === "?cold-offline") Object.defineProperty(navigator, "onLine", { value: false });
+  });
+  await a.evaluate(() => history.replaceState(null, "", "?cold-offline"));
+  await a.reload();
+  await status(a, "Create or unlock a fictional workspace");
+  assert.equal(await a.locator("#phrase").isDisabled(), true);
+  assert.equal(await a.locator("#workspace").isHidden(), true);
+  assert.equal(await a.evaluate(() => window.testAuth.calls), 0);
   await context.setOffline(false);
   await status(b, "Account reverified");
-  await a.reload();
+  await a.goto(url);
   await access(a, "open", "Unlocked revision 2");
   await openWorkout(a);
   assert.equal(await weight(a).inputValue(), "25");
@@ -128,6 +163,13 @@ test("private browser preview integrates History, favorites, offline saves, lock
   await a.evaluate(() => { window.testAuth.reject = true; });
   await context.setOffline(false);
   await status(a, "Account verification failed");
+  assert.equal(await a.locator("#workspace").isHidden(), true);
+  await a.evaluate(() => { window.testAuth.reject = false; });
+  await access(a, "open", "Unlocked revision 2");
+  await context.setOffline(true);
+  await a.evaluate(() => { window.testAuth.hang = true; });
+  await context.setOffline(false);
+  await a.getByRole("status").filter({ hasText: "Account verification failed" }).waitFor({ timeout: 15_000 });
   assert.equal(await a.locator("#workspace").isHidden(), true);
   await b.evaluate(() => window.testAuth.change("fictional-admin"));
   await status(b, "Account changed");
@@ -189,6 +231,15 @@ test("Chromium benchmarks fictional histories and checks expiry without persisti
       if (saves.filter(save => save.status === "fulfilled").length !== 1) throw Error("CAS did not isolate saves.");
       const fresh = await openPrivateWorkout(args);
       await measure("singleSaveMs", () => fresh.save(saveArgs));
+      const repeated = [];
+      for (let set = 0; set < 5; set++) {
+        const start = performance.now();
+        await fresh.save(saveArgs);
+        repeated.push(performance.now() - start);
+      }
+      repeated.sort((a, b) => a - b);
+      result.repeatedMedianMs = Math.round(repeated[2]);
+      result.repeatedMaxMs = Math.round(repeated[4]);
       now = 10;
       try { await opened.save(saveArgs); }
       catch (error) {

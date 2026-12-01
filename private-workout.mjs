@@ -1,7 +1,7 @@
 import { fictionalWorkoutData } from "./encrypted-editor.mjs";
 import { sealVault, vaultStorageKey } from "./stage6b-vault-core.mjs";
 
-export const OFFLINE_WINDOW_MS = 15 * 60 * 1000;
+export const OFFLINE_WINDOW_MS = 120 * 60 * 1000;
 const MAX_SNAPSHOT_BYTES = 20 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -72,9 +72,23 @@ async function decrypt(key, owner, record) {
 }
 
 async function verified(reverify, signal, expected) {
-  signal?.throwIfAborted();
-  const owner = await reverify();
-  signal?.throwIfAborted();
+  const timeout = AbortSignal.timeout(10000);
+  const request = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  request.throwIfAborted();
+  let abort;
+  let owner;
+  try {
+    owner = await Promise.race([
+      new Promise((_, reject) => {
+        abort = () => reject(request.reason);
+        request.addEventListener("abort", abort, { once: true });
+      }),
+      reverify(request)
+    ]);
+    request.throwIfAborted();
+  } finally {
+    request.removeEventListener("abort", abort);
+  }
   vaultStorageKey(owner);
   if (expected !== undefined && owner !== expected) throw Error("Account changed. Unlock again.");
   return owner;
@@ -94,26 +108,34 @@ export async function createPrivateWorkout({ store, reverify, passphrase, signal
 export async function openPrivateWorkout({ store, reverify, passphrase, signal, previous = false,
   now = Date.now, monotonic = () => performance.now(), windowMs = OFFLINE_WINDOW_MS }) {
   const owner = await verified(reverify, signal);
-  const stored = await store.read(owner, signal);
-  if (stored?.owner !== owner) throw Error("Create a fictional workspace for this account first.");
-  let current = previous ? stored.previous : stored.current;
-  if (!(current?.salt instanceof Uint8Array) || current.salt.length !== 16)
-    throw Error(previous ? "No previous revision available." : "Damaged key metadata.");
-  let key = await derive(passphrase, current.salt);
-  let data = await decrypt(key, owner, current);
+  async function read(passphrase, signal) {
+    const stored = await store.read(owner, signal);
+    if (stored?.owner !== owner) throw Error("Create a fictional workspace for this account first.");
+    const record = previous ? stored.previous : stored.current;
+    if (!(record?.salt instanceof Uint8Array) || record.salt.length !== 16)
+      throw Error(previous ? "No previous revision available." : "Damaged key metadata.");
+    const cryptoKey = await derive(passphrase, record.salt);
+    return { current: record, key: cryptoKey, data: await decrypt(cryptoKey, owner, record) };
+  }
+  let { current, key, data } = await read(passphrase, signal);
   await verified(reverify, signal, owner);
   const lifetime = new AbortController();
-  let deadline = now() + windowMs;
-  let monotonicDeadline = monotonic() + windowMs;
+  const deadline = now() + windowMs;
+  const monotonicDeadline = monotonic() + windowMs;
+  let visibility = new AbortController();
   let writing = false;
   function lock(reason = "Private workspace locked.") {
-    lifetime.abort(Error(reason));
     key = data = current = null;
+    lifetime.abort(Error(reason));
   }
   function requireActive() {
     if (now() >= deadline || monotonic() >= monotonicDeadline)
       lock("Private session expired. Reconnect and unlock.");
     lifetime.signal.throwIfAborted();
+  }
+  function requireUnlocked() {
+    requireActive();
+    if (!key) throw Error("Private workspace is paused. Enter its passphrase to resume.");
   }
   async function confirmOnline(signal) {
     requireActive();
@@ -125,21 +147,37 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
     requireActive();
   }
   return {
-    get data() { requireActive(); return data; },
-    get revision() { requireActive(); return current.revision; },
-    get expiresAt() { return deadline; },
+    get data() { requireUnlocked(); return data; },
+    get revision() { requireUnlocked(); return current.revision; },
+    get paused() { return !key; },
+    get remainingMs() { return Math.max(0, Math.min(deadline - now(), monotonicDeadline - monotonic())); },
     get signal() { return lifetime.signal; },
     readOnly: previous,
     lock,
+    checkExpiry: requireActive,
+    pause() {
+      visibility.abort();
+      visibility = new AbortController();
+      key = data = current = null;
+    },
+    async resume({ passphrase, offline, signal }) {
+      requireActive();
+      if (key || writing) throw Error("Wait for the previous operation to settle.");
+      const operation = AbortSignal.any([lifetime.signal, visibility.signal, signal]);
+      if (!offline) await confirmOnline(operation);
+      const opened = await read(passphrase, operation);
+      if (!offline) await confirmOnline(operation);
+      requireActive();
+      operation.throwIfAborted();
+      ({ current, key, data } = opened);
+    },
     async reconnect(signal) {
       await confirmOnline(AbortSignal.any([lifetime.signal, signal]));
-      deadline = now() + windowMs;
-      monotonicDeadline = monotonic() + windowMs;
     },
     async save({ id, exercises, offline, signal }) {
-      requireActive();
+      requireUnlocked();
       if (previous || writing) throw Error("This workspace cannot accept another save.");
-      const operation = AbortSignal.any([lifetime.signal, signal]);
+      const operation = AbortSignal.any([lifetime.signal, visibility.signal, signal]);
       writing = true;
       try {
         if (!offline) await confirmOnline(operation);
@@ -162,7 +200,7 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
         const next = { ...await encrypt(key, owner, revision, nextData), salt: current?.salt };
         requireActive();
         operation.throwIfAborted();
-        await store.save({ owner, current }, next, operation);
+        await store.save({ owner, current }, next, operation, requireUnlocked);
         operation.throwIfAborted();
         data = nextData;
         current = next;
@@ -172,7 +210,8 @@ export async function openPrivateWorkout({ store, reverify, passphrase, signal, 
       }
     },
     async exportBackup(passphrase, signal) {
-      const operation = AbortSignal.any([lifetime.signal, signal]);
+      requireUnlocked();
+      const operation = AbortSignal.any([lifetime.signal, visibility.signal, signal]);
       await confirmOnline(operation);
       const result = await sealVault({ userId: owner, passphrase, data });
       await confirmOnline(operation);
