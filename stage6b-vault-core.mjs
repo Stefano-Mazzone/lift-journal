@@ -19,6 +19,7 @@ export function vaultStorageKey(userId) {
   return VAULT_PREFIX + userId;
 }
 function toBase64(bytes) {
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
   let result = '';
   for (let i = 0; i < bytes.length; i += 32768) {
     result += String.fromCharCode(...bytes.subarray(i, i + 32768));
@@ -26,14 +27,18 @@ function toBase64(bytes) {
   return btoa(result);
 }
 function fromBase64(value, expectedLength = null) {
-  if (typeof value !== 'string' || !value || value.length > MAX_RECORD * 2 ||
-    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+  if (typeof value !== 'string' || !value || value.length > MAX_RECORD * 2 || value.length % 4) {
     fail('Invalid encrypted vault encoding.');
   }
-  let raw;
-  try { raw = atob(value); } catch { fail('Invalid encrypted vault encoding.'); }
-  if (expectedLength !== null && raw.length !== expectedLength) fail('Invalid encrypted vault parameters.');
-  return Uint8Array.from(raw, character => character.charCodeAt(0));
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  if (/[^A-Za-z0-9+/]/.test(value.slice(0, value.length - padding))) fail('Invalid encrypted vault encoding.');
+  let bytes;
+  try {
+    bytes = typeof Uint8Array.fromBase64 === 'function' ? Uint8Array.fromBase64(value) :
+      Uint8Array.from(atob(value), character => character.charCodeAt(0));
+  } catch { fail('Invalid encrypted vault encoding.'); }
+  if (expectedLength !== null && bytes.length !== expectedLength) fail('Invalid encrypted vault parameters.');
+  return bytes;
 }
 function requireData(data) {
   if (!plainObject(data) || !plainObject(data.sessions) ||

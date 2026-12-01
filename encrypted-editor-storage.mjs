@@ -2,11 +2,19 @@
 const storeName = "workspaces";
 
 export function encryptedEditorStorage(factory = globalThis.indexedDB) {
+  return workspaceStorage("lift-journal-encrypted-editor-test", factory);
+}
+
+export function privateWorkoutStorage(factory = globalThis.indexedDB) {
+  return workspaceStorage("lift-journal-private-workout-preview", factory);
+}
+
+function workspaceStorage(databaseName, factory) {
   async function transact(mode, signal, operation) {
     signal?.throwIfAborted();
     if (!factory) throw Error("Encrypted editor storage is unavailable.");
     const db = await new Promise((resolve, reject) => {
-      const request = factory.open("lift-journal-encrypted-editor-test", 1);
+      const request = factory.open(databaseName, 1);
       request.onupgradeneeded = () => request.result.createObjectStore(storeName, { keyPath: "owner" });
       request.onerror = () => reject(request.error);
       request.onblocked = () => {

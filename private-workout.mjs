@@ -1,0 +1,182 @@
+import { fictionalWorkoutData } from "./encrypted-editor.mjs";
+import { sealVault, vaultStorageKey } from "./stage6b-vault-core.mjs";
+
+export const OFFLINE_WINDOW_MS = 15 * 60 * 1000;
+const MAX_SNAPSHOT_BYTES = 20 * 1024 * 1024;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+const movements = ["Goblet Squat", "Lat Pulldown", "Dumbbell Bench Press",
+  "Romanian Deadlift", "Seated Cable Row", "Dumbbell Curl"];
+
+export function fictionalHistory(count = 300) {
+  if (!Number.isInteger(count) || count < 1 || count > 5000) throw Error("Invalid fictional history size.");
+  const data = fictionalWorkoutData();
+  data.sessions = Object.fromEntries(Array.from({ length: count }, (_, index) => {
+    const date = new Date(Date.UTC(2026, 10, 18 - index * 2)).toISOString();
+    return ["workout-" + index, {
+      name: "Fictional workout " + (count - index), day: index % 3, month: date.slice(0, 7),
+      started: date, finished: date,
+      exercises: movements.map((name, movement) => ({ name, sets: Array.from({ length: 4 }, (_, set) => ({
+        weight: String(20 + (index + movement) % 28 * 2.5), reps: String(12 - set), done: true
+      })) }))
+    }];
+  }));
+  data.favoriteMovements = movements.slice(0, 3);
+  return data;
+}
+
+export function historyIndex(data) {
+  return Object.entries(data.sessions).map(([id, workout]) => ({
+    id, name: workout.name, date: workout.scheduledDate || workout.started
+  })).sort((a, b) => b.date.localeCompare(a.date));
+}
+
+function aad(owner, revision) {
+  return encoder.encode(JSON.stringify(["lift-journal-private-workout-v1", owner, revision]));
+}
+
+async function derive(passphrase, salt) {
+  if (typeof passphrase !== "string" || passphrase.length < 12 || passphrase.length > 1024)
+    throw Error("Use a fictional workspace passphrase of 12 to 1024 characters.");
+  const input = await crypto.subtle.importKey("raw", encoder.encode(passphrase), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", iterations: 310000, salt },
+    input, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function encrypt(key, owner, revision, data) {
+  const bytes = encoder.encode(JSON.stringify(data));
+  if (bytes.length > MAX_SNAPSHOT_BYTES) throw Error("Private snapshot exceeds the prototype size limit.");
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad(owner, revision) },
+    key, bytes);
+  // An immutable random revision token also serves as the storage CAS identifier.
+  return { revision, sealed: crypto.randomUUID(), iv, ciphertext };
+}
+
+async function decrypt(key, owner, record) {
+  if (!Number.isSafeInteger(record?.revision) || record.revision < 1 ||
+      !(record.iv instanceof Uint8Array) || record.iv.length !== 12 ||
+      !(record.ciphertext instanceof ArrayBuffer) ||
+      record.ciphertext.byteLength > MAX_SNAPSHOT_BYTES + 16) throw Error("Damaged private revision.");
+  let bytes;
+  try {
+    bytes = await crypto.subtle.decrypt({
+      name: "AES-GCM", iv: record.iv, additionalData: aad(owner, record.revision)
+    }, key, record.ciphertext);
+  } catch {
+    throw Error("Cannot unlock this revision. Check the passphrase and archive integrity.");
+  }
+  const data = JSON.parse(decoder.decode(bytes));
+  if (!data?.sessions || !["kg", "lb"].includes(data.unit)) throw Error("Invalid private snapshot.");
+  return data;
+}
+
+async function verified(reverify, signal, expected) {
+  signal?.throwIfAborted();
+  const owner = await reverify();
+  signal?.throwIfAborted();
+  vaultStorageKey(owner);
+  if (expected !== undefined && owner !== expected) throw Error("Account changed. Unlock again.");
+  return owner;
+}
+
+export async function createPrivateWorkout({ store, reverify, passphrase, signal, count }) {
+  const owner = await verified(reverify, signal);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await derive(passphrase, salt);
+  const data = fictionalHistory(count);
+  const current = { ...await encrypt(key, owner, 1, data), salt };
+  await verified(reverify, signal, owner);
+  await store.create({ owner, current, previous: null }, signal);
+}
+
+// The key belongs to this in-memory session only. All authorization ends on lock or expiry.
+export async function openPrivateWorkout({ store, reverify, passphrase, signal, previous = false,
+  now = Date.now, monotonic = () => performance.now(), windowMs = OFFLINE_WINDOW_MS }) {
+  const owner = await verified(reverify, signal);
+  const stored = await store.read(owner, signal);
+  if (stored?.owner !== owner) throw Error("Create a fictional workspace for this account first.");
+  let current = previous ? stored.previous : stored.current;
+  if (!(current?.salt instanceof Uint8Array) || current.salt.length !== 16)
+    throw Error(previous ? "No previous revision available." : "Damaged key metadata.");
+  let key = await derive(passphrase, current.salt);
+  let data = await decrypt(key, owner, current);
+  await verified(reverify, signal, owner);
+  const lifetime = new AbortController();
+  let deadline = now() + windowMs;
+  let monotonicDeadline = monotonic() + windowMs;
+  let writing = false;
+  function lock(reason = "Private workspace locked.") {
+    lifetime.abort(Error(reason));
+    key = data = current = null;
+  }
+  function requireActive() {
+    if (now() >= deadline || monotonic() >= monotonicDeadline)
+      lock("Private session expired. Reconnect and unlock.");
+    lifetime.signal.throwIfAborted();
+  }
+  async function confirmOnline(signal) {
+    requireActive();
+    try { await verified(reverify, signal, owner); }
+    catch (error) {
+      if (!signal.aborted) lock("Account verification failed. Unlock again online.");
+      throw error;
+    }
+    requireActive();
+  }
+  return {
+    get data() { requireActive(); return data; },
+    get revision() { requireActive(); return current.revision; },
+    get expiresAt() { return deadline; },
+    get signal() { return lifetime.signal; },
+    readOnly: previous,
+    lock,
+    async reconnect(signal) {
+      await confirmOnline(AbortSignal.any([lifetime.signal, signal]));
+      deadline = now() + windowMs;
+      monotonicDeadline = monotonic() + windowMs;
+    },
+    async save({ id, exercises, offline, signal }) {
+      requireActive();
+      if (previous || writing) throw Error("This workspace cannot accept another save.");
+      const operation = AbortSignal.any([lifetime.signal, signal]);
+      writing = true;
+      try {
+        if (!offline) await confirmOnline(operation);
+        operation.throwIfAborted();
+        const workout = Object.hasOwn(data.sessions, id) && data.sessions[id];
+        if (!workout || exercises.length !== workout.exercises.length) throw Error("Choose a valid workout.");
+        const updated = workout.exercises.map((exercise, index) => {
+          if (exercises[index].length !== exercise.sets.length) throw Error("Invalid number of sets.");
+          return { ...exercise, sets: exercise.sets.map((set, setIndex) => {
+            const { weight, reps, done } = exercises[index][setIndex];
+            if (typeof weight !== "string" || !/^\d{1,4}(\.\d{1,2})?$/.test(weight) ||
+                typeof reps !== "string" || !/^\d{1,3}$/.test(reps) || typeof done !== "boolean")
+              throw Error("Enter a valid weight and repetition count.");
+            return { ...set, weight, reps, done };
+          }) };
+        });
+        const nextData = { ...data, sessions: { ...data.sessions, [id]: { ...workout, exercises: updated } } };
+        const revision = current.revision + 1;
+        if (!Number.isSafeInteger(revision)) throw Error("Revision limit reached.");
+        const next = { ...await encrypt(key, owner, revision, nextData), salt: current?.salt };
+        requireActive();
+        operation.throwIfAborted();
+        await store.save({ owner, current }, next, operation);
+        operation.throwIfAborted();
+        data = nextData;
+        current = next;
+        return revision;
+      } finally {
+        writing = false;
+      }
+    },
+    async exportBackup(passphrase, signal) {
+      const operation = AbortSignal.any([lifetime.signal, signal]);
+      await confirmOnline(operation);
+      const result = await sealVault({ userId: owner, passphrase, data });
+      await confirmOnline(operation);
+      return result;
+    }
+  };
+}

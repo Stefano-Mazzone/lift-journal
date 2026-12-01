@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; connect-src https://jarhehbbjcehbotfocbd.supabase.co; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Lift Journal private workout preview</title>
+<style>
+:root { color-scheme: dark; background: #0c151c; color: #edf4f7; font: 1rem/1.5 system-ui, sans-serif; }
+body { max-width: 55rem; padding: 1rem; margin: auto; }
+section, fieldset { border: 1px solid #3d5667; border-radius: .55rem; padding: .75rem; margin: .6rem 0; }
+button, input { font: inherit; padding: .4rem; max-width: 100%; }
+button { margin: .2rem; }
+label { display: inline-flex; align-items: center; gap: .4rem; margin: .3rem; }
+input[inputmode] { width: 5rem; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<h1>Private workouts</h1>
+<p>Fictional localhost preview. <a href="./private-preview.html">Test account sign-in</a> · <a href="./encrypted-restore-test.html">Backup recovery rehearsal</a></p>
+<form id="access">
+<fieldset id="access-controls" disabled>
+<legend>Private workspace</legend>
+<label for="phrase">Workspace passphrase</label>
+<input id="phrase" type="password" autocomplete="off" maxlength="1024" required>
+<button value="open">Unlock</button>
+<button value="create">Create fictional history</button>
+<button value="previous">Open previous revision</button>
+</fieldset>
+</form>
+<p id="status" role="status"></p>
+<section id="workspace" hidden>
+<nav aria-label="Private workouts">
+<button id="show-history" type="button">History</button>
+<button id="show-favorites" type="button">Favorites</button>
+<button id="lock" type="button">Lock</button>
+</nav>
+<section id="history">
+<h2>History</h2>
+<label for="filter">Find a workout</label><input id="filter" type="search">
+<p id="history-count"></p><ul id="history-list"></ul>
+<button id="earlier" type="button">Previous page</button><button id="later" type="button">Next page</button>
+</section>
+<section id="favorites" hidden><h2>Favorite movements</h2><ul id="favorite-list"></ul></section>
+<form id="workout" hidden>
+<h2 id="workout-name"></h2>
+<div id="exercises"></div>
+<button id="save">Save encrypted sets</button>
+</form>
+<form id="backup">
+<label for="backup-phrase">Passphrase for encrypted backup</label>
+<input id="backup-phrase" type="password" minlength="12" maxlength="1024" autocomplete="off" required>
+<button id="export">Download backup</button>
+</form>
+</section>
+</main>
+<script src="./auth-config.js"></script>
+<script type="module" src="./private-workout-ui.mjs"></script>
+</body>
+</html>
