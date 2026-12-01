@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lift Journal iPhone test sign-in</title>
+<style>
+body { max-width: 30rem; margin: 2rem auto; padding: 1rem; font: 1rem/1.5 system-ui, sans-serif; }
+label, input { display: block; }
+input, button { box-sizing: border-box; font: inherit; min-height: 44px; padding: .5rem; }
+input { width: 100%; margin-bottom: 1rem; }
+</style>
+</head>
+<body>
+<h1>Fictional test account</h1>
+<p>Sign in with the designated test account. Keep its password and the workout passphrase private.</p>
+<form id="signin">
+<fieldset id="signin-controls" disabled>
+<label for="test-email">Test account email</label>
+<input id="test-email" type="email" required autocomplete="username">
+<label for="test-password">Test account password</label>
+<input id="test-password" type="password" required autocomplete="current-password">
+<button>Sign in</button>
+</fieldset>
+</form>
+<p id="signin-status" role="status"></p>
+<a href="./private-workout-preview.html">Return to private workouts</a>
+<script src="./auth-config.js"></script>
+<script type="module" src="./iphone-test-signin.mjs"></script>
+</body>
+</html>

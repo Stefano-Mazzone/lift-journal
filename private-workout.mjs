@@ -99,11 +99,18 @@ async function verified(reverify, signal, expected) {
   return owner;
 }
 
-export async function createPrivateWorkout({ store, reverify, passphrase, signal, count }) {
+export async function createPrivateWorkout({ store, reverify, passphrase, signal, count, startIncomplete = false }) {
   const owner = await verified(reverify, signal);
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const key = await derive(passphrase, salt);
   const data = fictionalHistory(count);
+  if (startIncomplete) {
+    const workout = data.sessions["workout-0"];
+    workout.finished = null;
+    for (const exercise of workout.exercises) {
+      for (const set of exercise.sets) set.done = false;
+    }
+  }
   const current = { ...await encrypt(key, owner, 1, data), salt };
   await verified(reverify, signal, owner);
   await store.create({ owner, current, previous: null }, signal);

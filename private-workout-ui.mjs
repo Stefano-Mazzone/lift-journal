@@ -243,7 +243,7 @@ access.addEventListener("submit", event => {
   void run("Verifying account and encrypted workspace…", async signal => {
     const args = { store, reverify, passphrase, signal };
     if (action === "create") {
-      await createPrivateWorkout(args);
+      await createPrivateWorkout({ ...args, startIncomplete: approvedPhoneOrigin() });
       if (!signal.aborted) setStatus("Fictional history created. Enter the passphrase again to unlock.");
       return;
     }
@@ -392,12 +392,24 @@ window.addEventListener("online", () => {
   }
 });
 
+function approvedPhoneOrigin() {
+  const phone = window.LIFT_JOURNAL_IPHONE_TEST;
+  return location.protocol === "https:" && location.origin === phone?.origin && !!phone.email;
+}
+
 async function init() {
   const config = window.LIFT_JOURNAL_AUTH;
-  if (!["127.0.0.1", "localhost"].includes(location.hostname) ||
+  const phone = window.LIFT_JOURNAL_IPHONE_TEST;
+  const phoneOrigin = approvedPhoneOrigin();
+  if ((!["127.0.0.1", "localhost"].includes(location.hostname) && !phoneOrigin) ||
       !config?.testLoginEnabled || config.signupEnabled || !config.url || !config.publishableKey) {
-    setStatus("Private preview requires localhost and the test account configuration.");
+    setStatus("Private preview requires localhost or the approved HTTPS test origin.");
     return;
+  }
+  if (phoneOrigin && "serviceWorker" in navigator) {
+    void navigator.serviceWorker.register("./iphone-offline-fallback.js").catch(() => {
+      byId("offline-fallback-status").textContent = "Offline refresh notice unavailable. Reconnect and reload if Safari shows its offline page.";
+    });
   }
   try {
     const { createClient } = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/+esm");
@@ -426,7 +438,8 @@ async function init() {
       if (error instanceof TypeError || error?.name === "AuthRetryableFetchError" || error?.status === 0 ||
           error?.status === 408 || error?.status === 429 || error?.status >= 500)
         throw new VerificationUnavailable("Network verification unavailable.");
-      if (error || !data?.user?.id) throw Error("Sign in as the workspace owner.");
+      if (error || !data?.user?.id || (phoneOrigin && data.user.email?.toLowerCase() !== phone.email))
+        throw Error("Sign in as the designated workspace test account.");
       if (account && data.user.id !== account) {
         lock("Account changed. Unlock again.");
         account = data.user.id;
