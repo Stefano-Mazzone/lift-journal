@@ -154,10 +154,11 @@ test("rejects unencrypted metadata and an impossible slot pointer without storin
   const { copies, args } = setup();
   for (const raw of [
     JSON.stringify({ ...JSON.parse(v1), plaintext: "fictional data outside the envelope" }),
+    '{"ownerId":"ignored fictional plaintext",' + v1.slice(1),
     JSON.stringify({ ...archive, slots: [...archive.slots].reverse(),
       head: JSON.stringify({ ...JSON.parse(archive.head), slot: 1 - index }) })
   ]) {
-    await assert.rejects(restoreEncryptedBackup({ ...args, raw }), /unexpected fields|metadata is incomplete/);
+    await assert.rejects(restoreEncryptedBackup({ ...args, raw }), /unexpected fields|metadata is incomplete|JSON encoding/);
   }
   assert.equal(copies.size, 1);
   assert.deepEqual([...active], originals);

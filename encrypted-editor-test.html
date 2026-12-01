@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; connect-src https://jarhehbbjcehbotfocbd.supabase.co; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Lift Journal encrypted workout editing rehearsal</title>
+<style>
+body { font: 1rem/1.5 system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+label { display: block; margin-top: .5rem; }
+input, button { font: inherit; max-width: 100%; }
+button { margin: .75rem .35rem .3rem 0; }
+fieldset { margin-top: .75rem; }
+[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Encrypted workout editing rehearsal</h1>
+<p>Sign in on the <a href="./private-preview.html">test account page</a>, then return here. This workspace starts with a fictional workout. Use a separate test passphrase of at least 12 characters.</p>
+<form id="access">
+<fieldset id="access-controls" disabled>
+<label for="phrase">Test encryption passphrase</label>
+<input id="phrase" type="password" maxlength="1024" autocomplete="off" required>
+<button value="open">Unlock</button>
+<button value="create">Create fictional workspace</button>
+<button value="previous">Open previous revision</button>
+</fieldset>
+</form>
+<button id="lock" type="button" disabled>Lock and discard pending edits</button>
+<form id="editor" hidden>
+<h2 id="workout"></h2>
+<div id="sets"></div>
+<button id="save" type="submit">Save encrypted sets</button>
+<button id="export" type="button">Download encrypted backup</button>
+</form>
+<p id="status" role="status" aria-live="polite">Checking test account service…</p>
+</main>
+<script src="./auth-config.js"></script>
+<script type="module" src="./encrypted-editor-ui.mjs"></script>
+</body>
+</html>

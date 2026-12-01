@@ -7,8 +7,15 @@ const v2Format = "lift-journal-private-v2-test";
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 function parse(raw) {
   if (typeof raw !== "string" || !raw) throw Error("Encrypted backup is incomplete.");
-  try { return JSON.parse(raw); }
+  let parsed;
+  try { parsed = JSON.parse(raw); }
   catch { throw Error("Encrypted backup contains malformed JSON."); }
+  // The shipped exporters write compact JSON or two-space indentation.
+  // Reject duplicate keys and ignored plaintext instead of persisting them.
+  const trimmed = raw.trim();
+  if (trimmed !== JSON.stringify(parsed) && trimmed !== JSON.stringify(parsed, null, 2))
+    throw Error("Encrypted backup does not match the exported JSON encoding.");
+  return parsed;
 }
 
 function requireFields(record, fields) {
@@ -45,7 +52,8 @@ function readArchive(raw, owner) {
   if (head.ownerId !== owner) throw Error("Backup belongs to another account.");
   if (!Number.isSafeInteger(head.revision) || head.revision < 1 || head.revision > 1_000_000_000 ||
       head.slot !== (head.revision - 1) % 2 || !Array.isArray(archive.slots) || archive.slots.length !== 2 ||
-      typeof archive.exported !== "string" || !Number.isFinite(Date.parse(archive.exported))) {
+      typeof archive.exported !== "string" || !Number.isFinite(Date.parse(archive.exported)) ||
+      new Date(archive.exported).toISOString() !== archive.exported) {
     throw Error("Compartment backup metadata is incomplete or invalid.");
   }
   function readSlot(index, revision) {
