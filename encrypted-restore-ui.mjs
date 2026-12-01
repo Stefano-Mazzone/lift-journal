@@ -12,7 +12,6 @@ let pending = null;
 
 function reset(message) {
   pending?.abort(Error(message));
-  pending = null;
   phrase.value = "";
   checkedFile = null;
   save.disabled = true;
@@ -77,7 +76,7 @@ async function init() {
       controls.disabled = true;
       status.textContent = "Verifying account and encrypted data…";
       try {
-        const raw = await file.text();
+        const raw = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
         const args = { raw, passphrase, reverify, destination, signal: operation.signal };
         if (action === "save") {
           const saved = await restoreEncryptedBackup(args);

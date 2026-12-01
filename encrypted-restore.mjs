@@ -11,11 +11,21 @@ function parse(raw) {
   catch { throw Error("Encrypted backup contains malformed JSON."); }
 }
 
+function requireFields(record, fields) {
+  if (!object(record) || Object.keys(record).length !== fields.length ||
+      !fields.every(field => Object.hasOwn(record, field))) {
+    throw Error("Encrypted backup metadata contains missing or unexpected fields.");
+  }
+}
+
 function vault(raw, owner) {
   const record = parse(raw);
   if (!object(record) || record.version !== VAULT_VERSION)
     throw Error("Unsupported encrypted vault version.");
   if (record.ownerId !== owner) throw Error("Backup belongs to another account.");
+  requireFields(record, ["version", "ownerId", "kdf", "cipher"]);
+  requireFields(record.kdf, ["name", "hash", "iterations", "salt"]);
+  requireFields(record.cipher, ["name", "iv", "data"]);
   return raw;
 }
 
@@ -28,17 +38,20 @@ function readArchive(raw, owner) {
     return { format: "Stage 6B", revision: null, active: vault(raw, owner), previous: null };
   }
   if (archive.format !== v2Format) throw Error("Unsupported encrypted backup format.");
+  requireFields(archive, ["format", "exported", "head", "slots"]);
   const head = parse(archive.head);
   if (!object(head) || head.version !== 2) throw Error("Unsupported compartment head version.");
+  requireFields(head, ["version", "ownerId", "revision", "slot"]);
   if (head.ownerId !== owner) throw Error("Backup belongs to another account.");
   if (!Number.isSafeInteger(head.revision) || head.revision < 1 || head.revision > 1_000_000_000 ||
-      ![0, 1].includes(head.slot) || !Array.isArray(archive.slots) || archive.slots.length !== 2 ||
+      head.slot !== (head.revision - 1) % 2 || !Array.isArray(archive.slots) || archive.slots.length !== 2 ||
       typeof archive.exported !== "string" || !Number.isFinite(Date.parse(archive.exported))) {
     throw Error("Compartment backup metadata is incomplete or invalid.");
   }
   function readSlot(index, revision) {
     const slot = parse(archive.slots[index]);
     if (!object(slot) || slot.version !== 2) throw Error("Unsupported compartment slot version.");
+    requireFields(slot, ["version", "ownerId", "revision", "sealed"]);
     if (slot.ownerId !== owner) throw Error("Backup belongs to another account.");
     if (slot.revision !== revision) throw Error("Stale or interrupted compartment revision.");
     return vault(slot.sealed, owner);

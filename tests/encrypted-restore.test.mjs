@@ -149,3 +149,16 @@ test("independent reopen rejects wrong account, wrong passphrase and a mismatche
   assert.deepEqual([...copies], before);
   assert.deepEqual([...active], originals);
 });
+
+test("rejects unencrypted metadata and an impossible slot pointer without storing either", async () => {
+  const { copies, args } = setup();
+  for (const raw of [
+    JSON.stringify({ ...JSON.parse(v1), plaintext: "fictional data outside the envelope" }),
+    JSON.stringify({ ...archive, slots: [...archive.slots].reverse(),
+      head: JSON.stringify({ ...JSON.parse(archive.head), slot: 1 - index }) })
+  ]) {
+    await assert.rejects(restoreEncryptedBackup({ ...args, raw }), /unexpected fields|metadata is incomplete/);
+  }
+  assert.equal(copies.size, 1);
+  assert.deepEqual([...active], originals);
+});
